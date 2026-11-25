@@ -1,0 +1,66 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Gradle 8.5 потрібен лише для того, щоб за потреби створити Gradle wrapper;
+      # сама збірка йде через ./gradlew. Також вмикає кеш Gradle.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Prepare Gradle wrapper
+        run: |
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "Gradle wrapper не знайдено - створюю (Gradle 8.5)"
+            WRAP_DIR="$(mktemp -d)"
+            : > "$WRAP_DIR/settings.gradle"
+            (cd "$WRAP_DIR" && gradle wrapper --gradle-version 8.5 --distribution-type bin)
+            mkdir -p gradle/wrapper
+            cp "$WRAP_DIR/gradlew" ./gradlew
+            cp "$WRAP_DIR/gradlew.bat" ./gradlew.bat
+            cp "$WRAP_DIR/gradle/wrapper/gradle-wrapper.jar" gradle/wrapper/gradle-wrapper.jar
+            if [ ! -f gradle/wrapper/gradle-wrapper.properties ]; then
+              cp "$WRAP_DIR/gradle/wrapper/gradle-wrapper.properties" gradle/wrapper/gradle-wrapper.properties
+            fi
+          fi
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
