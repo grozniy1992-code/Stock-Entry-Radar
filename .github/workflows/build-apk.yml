@@ -3,7 +3,6 @@ name: Build APK
 on:
   push:
     branches: [ main, master ]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -13,11 +12,118 @@ jobs:
   build:
     name: Build debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # Сам знаходить проєкт: у корені репозиторію, у вкладеній папці
+      # або всередині ZIP-архіву, який завантажили як є.
+      - name: Find project
+        id: project
+        run: |
+          DIAG="$RUNNER_TEMP/diag.txt"
+          : > "$DIAG"
+
+          echo "=== Файли в репозиторії ==="
+          ls -la
+          echo
+
+          # Шукає папку, де поруч лежать settings.gradle.kts і app/build.gradle.kts
+          find_project() {
+            local base="$1" f d
+            while IFS= read -r f; do
+              d="$(dirname "$f")"
+              if [ -f "$d/app/build.gradle.kts" ]; then
+                echo "$d"
+                return 0
+              fi
+            done < <(find "$base" -maxdepth 4 -name settings.gradle.kts -not -path '/.git/' | sort)
+            return 1
+          }
+
+          DIR=""
+          if DIR="$(find_project .)"; then
+            echo "Проєкт знайдено: $DIR"
+          else
+            DIR=""
+            echo "Готового проєкту в репозиторії немає - шукаю ZIP-архів з проєктом..."
+            while IFS= read -r Z; do
+              if unzip -l "$Z" 2>/dev/null | grep -q "settings.gradle.kts"; then
+                echo "Знайдено архів: $Z - розпаковую"
+                rm -rf _project
+                mkdir _project
+                unzip -q -o "$Z" -d _project
+                if DIR="$(find_project _project)"; then
+                  echo "Проєкт знайдено в архіві: $DIR"
+                  break
+                fi
+                DIR=""
+              fi
+            done < <(find . -maxdepth 3 -iname '.zip' -not -path './.git/' -not -path './_project/' | sort)
+          fi
+
+          if [ -z "$DIR" ]; then
+            {
+              echo "У репозиторії не знайдено проєкт Android: немає пари файлів settings.gradle.kts + app/build.gradle.kts."
+              echo
+              echo "Перевірка кореня репозиторію:"
+              for p in settings.gradle.kts build.gradle.kts gradle.properties app/build.gradle.kts \
+                       app/src/main/AndroidManifest.xml \
+                       app/src/main/java/com/example/stockentryradar/MainActivity.kt; do
+                if [ -e "$p" ]; then echo "  є      $p"; else echo "  НЕМАЄ  $p"; fi
+              done
+              echo
+              echo "Дерево файлів (до 3 рівнів):"
+              find . -mindepth 1 -maxdepth 3 -not -path './.git' -not -path './.git/' | sort | head -n 100
+            } > "$DIAG"
+            cat "$DIAG"
+            {
+              echo "### ❌ Не знайдено проєкт Android"
+              echo "Завантажте в репозиторій файл StockEntryRadar.zip (не розпаковуючи) або весь вміст папки StockEntryRadar, після цього збірка почнеться сама."
+              echo ''
+              cat "$DIAG"
+              echo ''
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Не знайдено проєкт Android. Завантажте в репозиторій StockEntryRadar.zip (не розпаковуючи)."
+            exit 1
+          fi
+
+          echo
+          echo "=== Перевірка файлів проєкту ($DIR) ==="
+          MISSING=0
+          for p in settings.gradle.kts build.gradle.kts gradle.properties \
+                   app/build.gradle.kts \
+                   app/src/main/AndroidManifest.xml \
+                   app/src/main/java/com/example/stockentryradar/MainActivity.kt \
+                   app/src/main/res/values/themes.xml \
+                   app/src/main/res/values/colors.xml \
+                   app/src/main/res/values/strings.xml \
+                   app/src/main/res/drawable/ic_launcher_foreground.xml \
+                   app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml \
+                   app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml; do
+            if [ -f "$DIR/$p" ]; then
+              echo "  ok     $p" | tee -a "$DIAG"
+            else
+              echo "  НЕМАЄ  $p" | tee -a "$DIAG"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            {
+              echo "### ❌ У проєкті бракує файлів"
+              echo "Додайте файли, позначені словом НЕМАЄ (папку app завантажуйте цілою, з усіма підпапками), після цього збірка почнеться сама."
+              echo ''
+              cat "$DIAG"
+              echo ''
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::У проєкті бракує файлів - дивіться рядки НЕМАЄ вище."
+            exit 1
+          fi
+
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Усі файли на місці."
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -33,6 +139,7 @@ jobs:
           gradle-version: '8.5'
 
       - name: Prepare Gradle wrapper
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
           if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
             echo "Gradle wrapper не знайдено - створюю (Gradle 8.5)"
@@ -55,12 +162,19 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set +e
+          ./gradlew assembleDebug --console=plain > "$GITHUB_WORKSPACE/build.log" 2>&1
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            {
+              echo "=================== ПОМИЛКА ЗБІРКИ: скопіюйте все, що нижче ==================="
+              grep -m1 -B3 -A25 "What went wrong" "$GITHUB_WORKSPACE/build.log" || true
+              echo
+              echo "--- помилки компіляції (рядки e: ...) ---"
+              grep -E "^(e: |ERROR:|error:)" "$GITHUB_WORKSPACE/build.log" | head -n 40 || true
+              echo
+              echo "--- кінець логу ---"
+              tail -n 40 "$GI
